@@ -838,6 +838,12 @@ struct Options {
     /// (drop_superseded) after writing the same bytes once more, so on a long single conversation every turn pays a
     /// whole-snapshot copy for nothing.  0 = park every turn, as before.
     int64_t conversation_cache_park_gain = 0;
+    /// --conversation-cache-dir PATH / STRATA_CONV_CACHE_DIR: Tier-2 NVMe conversation slot cache directory
+    std::string conversation_cache_dir;
+    int64_t conversation_cache_disk_mib = 32768;
+    int conversation_cache_disk_slots = 16;
+    bool conversation_cache_disk_mib_given = false;
+    bool conversation_cache_disk_slots_given = false;
     /// --memory-limit-mib N / STRATA_MEMORY_LIMIT_MIB: the total RAM this engine's container or cgroup may use, for a
     /// container that cannot see its real limit (0 or unset = none; the flag wins over the variable)
     int64_t memory_limit_mib = -1;
@@ -1006,6 +1012,9 @@ void usage() {
                  "  --conversation-cache-park-gain N  --serve: park only after the conversation advanced N tokens past\n"
                  "                       the copy it would supersede, so a turn that grew by a few hundred tokens does not\n"
                  "                       write a whole snapshot that the next turn drops (default 0 = park every turn)\n"
+                 "  --conversation-cache-dir PATH  --serve: spill/unload parked conversations to NVMe (default unset)\n"
+                 "  --conversation-cache-disk-mib N  --serve: NVMe conversation cache size limit in MiB (default 32768)\n"
+                 "  --conversation-cache-disk-slots N  --serve: max NVMe conversation slots (default 16)\n"
                  "  --session-min-free-mib N  --serve: disk space a SAVE must leave free (default 4096; 0 = no check)\n"
                  "  --session-save-reclaim  --serve: reclaim unpinned host caches if SAVE needs RAM (opt-in)\n"
                  "  --vram-elastic       --serve (#533, opt-in, NVIDIA): the expert cache in segments (--vram-segment-mib,\n"
@@ -2768,15 +2777,17 @@ int main(int argc, char** argv) {
         else if (a == "--vision") o.vision = true;
         else if (a == "--session-save-reclaim") o.session_save_reclaim = true;
         else if (a == "--prompt-cache") o.prompt_cache = std::max(0, std::atoi(next("--prompt-cache")));
+        else if (a == "--conversation-cache-dir") o.conversation_cache_dir = next("--conversation-cache-dir");
         else if (a == "--conversation-cache-mib" || a == "--conversation-cache-slots" ||
                  a == "--conversation-cache-min-free-mib" || a == "--conversation-cache-min-tokens" ||
                  a == "--conversation-cache-park-gain" ||
+                 a == "--conversation-cache-disk-mib" || a == "--conversation-cache-disk-slots" ||
                  a == "--session-min-free-mib" || a == "--memory-limit-mib") {
             const std::string value = next(a.c_str());
             int64_t number = 0;
             const auto result = std::from_chars(value.data(), value.data() + value.size(), number);
             const int64_t limit = (a == "--conversation-cache-slots" || a == "--conversation-cache-min-tokens" ||
-                                   a == "--conversation-cache-park-gain")
+                                   a == "--conversation-cache-park-gain" || a == "--conversation-cache-disk-slots")
                                       ? INT32_MAX : INT64_MAX / (1024 * 1024);
             if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || number < 0 || number > limit) {
                 std::fprintf(stderr, "%s needs a nonnegative integer within range\n", a.c_str());
@@ -2786,7 +2797,13 @@ int main(int argc, char** argv) {
             else if (a == "--conversation-cache-min-free-mib") o.conversation_cache_min_free_mib = number;
             else if (a == "--conversation-cache-min-tokens") o.conversation_cache_min_tokens = number;
             else if (a == "--conversation-cache-park-gain") o.conversation_cache_park_gain = number;
-            else if (a == "--session-min-free-mib") o.session_min_free_mib = number;
+            else if (a == "--conversation-cache-disk-mib") {
+                o.conversation_cache_disk_mib = number;
+                o.conversation_cache_disk_mib_given = true;
+            } else if (a == "--conversation-cache-disk-slots") {
+                o.conversation_cache_disk_slots = (int) number;
+                o.conversation_cache_disk_slots_given = true;
+            } else if (a == "--session-min-free-mib") o.session_min_free_mib = number;
             else if (a == "--memory-limit-mib") o.memory_limit_mib = number;
             else o.conversation_cache_slots = (int) number;
         }
@@ -3100,6 +3117,26 @@ int main(int argc, char** argv) {
                              mib > 0 ? (", --memory-limit-mib " + std::to_string((long long) mib)).c_str() : "",
                              (long long) o.conversation_cache_min_free_mib);
             }
+        }
+    }
+    if (o.conversation_cache_dir.empty()) {
+        if (const char* v = std::getenv("STRATA_CONV_CACHE_DIR"); v != nullptr && v[0] != '\0')
+            o.conversation_cache_dir = v;
+    }
+    if (!o.conversation_cache_disk_mib_given) {
+        if (const char* v = std::getenv("STRATA_CONV_CACHE_DISK_MIB"); v != nullptr && v[0] != '\0') {
+            int64_t n = 0;
+            const auto r = std::from_chars(v, v + std::strlen(v), n);
+            if (r.ec == std::errc{} && r.ptr == v + std::strlen(v) && n >= 0 && n <= INT64_MAX / (1024 * 1024))
+                o.conversation_cache_disk_mib = n;
+        }
+    }
+    if (!o.conversation_cache_disk_slots_given) {
+        if (const char* v = std::getenv("STRATA_CONV_CACHE_DISK_SLOTS"); v != nullptr && v[0] != '\0') {
+            int64_t n = 0;
+            const auto r = std::from_chars(v, v + std::strlen(v), n);
+            if (r.ec == std::errc{} && r.ptr == v + std::strlen(v) && n >= 0 && n <= INT32_MAX)
+                o.conversation_cache_disk_slots = (int) n;
         }
     }
     if (o.serve && o.conversation_cache_mib > 0 && (o.prompt_cache == 0 || o.conversation_cache_slots == 0))
@@ -8165,6 +8202,23 @@ int main(int argc, char** argv) {
         }
         return best;
     };
+    const int64_t kv_grow_floor = [&]() -> int64_t {
+        if (!strata::core::qsa_kv_elastic() || xcache.slots() <= 128) return 128;
+        const uint64_t full_b = strata::core::qsa_kv_elastic_full_bytes();
+        const uint64_t mapped_b = strata::core::qsa_kv_elastic_mapped_bytes();
+        const uint64_t need_b = (full_b > mapped_b ? full_b - mapped_b : 0) + strata::core::vmm_granularity();
+        int64_t f = 128;
+        if (xcache.slot_offsets() != nullptr) {
+            const uint64_t base_b = xcache.slot_offset(128);
+            while (f < xcache.slots() && xcache.slot_offset(f) - base_b < need_b) ++f;
+        } else {
+            const uint64_t blob = std::max<uint64_t>(1, strata::kernels::cpu::expert_layout().max_blob);
+            f += (int64_t) ((need_b + blob - 1) / blob);
+        }
+        f += 64;
+        const int64_t min_lend = std::max<int64_t>(1024, lend_slots(4096));
+        return std::min(f, std::max<int64_t>(128, xcache.slots() - min_lend));
+    }();
     auto plan_lend = [&](int64_t& chunk) -> int64_t {
         auto slots_for = lend_slots;
         // 0.1.39's list with its ring (also the size up to which a prompt keeps that ring under #583)
@@ -8176,7 +8230,7 @@ int main(int argc, char** argv) {
                 if (c > 8192 && (c > o.prefill_auto_max || c > o.max_context)) continue;
                 if (o.prefill_auto_cap > 0 && c > o.prefill_auto_cap) continue;   // #1630
                 const int64_t k = slots_for(c);
-                if (k + 128 <= xcache.slots() && k * 100 <= kAutoLendPct * xcache.slots()) return c;
+                if (k + kv_grow_floor <= xcache.slots() && k * 100 <= kAutoLendPct * xcache.slots()) return c;
             }
             return 0;
         };
@@ -8198,7 +8252,7 @@ int main(int argc, char** argv) {
             constexpr int64_t kRingMin = 16;
             const int64_t small = old_rule();   // 0.1.39's chunk (and its ring for the prompts that fit it)
             const int64_t ring_max = strata::prefill::Prefill::ring_cap_for(small);
-            const int64_t budget = std::min(xcache.slots() - 128, kAutoLendPct * xcache.slots() / 100);
+            const int64_t budget = std::max<int64_t>(0, std::min(xcache.slots() - kv_grow_floor, kAutoLendPct * xcache.slots() / 100));
             // The room is a BYTE budget.  A ring slot is max_blob bytes (`carve` lays out one whole blob each),
             // while these cache slots hold their own layer's blob, which is smaller than max_blob unless the cache
             // happens to hold the pack's biggest layer - on the 4-way IQ3_S rig that is 2.15 MiB a slot against a
@@ -8221,7 +8275,7 @@ int main(int argc, char** argv) {
                     // ring_slots() now returns `room` - unless STRATA_PREFILL_RING overrides it, in which case the
                     // chunk has to fit THAT ring, which is the pre-fix rule and the A/B arm
                     const int64_t k = slots_for(t);
-                    return k + 128 <= xcache.slots() && k * 100 <= kAutoLendPct * xcache.slots();
+                    return k + kv_grow_floor <= xcache.slots() && k * 100 <= kAutoLendPct * xcache.slots();
                 });
             };
             int64_t c = scan(ring_max);
@@ -8238,7 +8292,7 @@ int main(int argc, char** argv) {
         }
         for (int64_t c = chunk; c >= 256; c /= 2) {
             const int64_t k = slots_for(c);
-            if (k + 128 <= xcache.slots()) { chunk = c; return k; }
+            if (k + kv_grow_floor <= xcache.slots()) { chunk = c; return k; }
         }
         return 0;
     };
@@ -8983,9 +9037,12 @@ int main(int argc, char** argv) {
             // 128-slot floor.  The percentage cap is an AUTO-chunk rule and only the auto scan applies it - an
             // explicit --prefill is the operator's number, and a loan of it only has to fit.  With one participant
             // (no split) this reduces to plan_lend exactly, so the single-GPU loan is unchanged from main.
+            auto part_floor = [&](const PfPart& p) -> int64_t {
+                return p.cache == &xcache ? kv_grow_floor : 128;
+            };
             auto fits_one = [&](const PfPart& p, int64_t c, bool cap) -> bool {
                 const int64_t k = part_slots(p, c);
-                if (k <= 0 || k + 128 > p.cache->slots()) return false;
+                if (k <= 0 || k + part_floor(p) > p.cache->slots()) return false;
                 return !(cap && k * 100 > kAutoLendPct * p.cache->slots());
             };
             // `only`: CUDA0's cache alone (#448: what one GPU would choose, for the log below); null: every one
@@ -9014,10 +9071,10 @@ int main(int argc, char** argv) {
                 int64_t room = cap;
                 for (const PfPart& p : pf_parts) {
                     if (only != nullptr && &p != only) continue;
-                    // clamped at 0: a cache under 128 slots has a negative lend budget, and `slots - budget` is
+                    // clamped at 0: a cache under part_floor(p) slots has a negative lend budget, and `slots - budget` is
                     // then `slots`, which is off_[slots] - the end of the prefix sum, so that cache lends 0 bytes
                     // rather than reading one entry past its offsets
-                    const int64_t budget = std::max<int64_t>(0, std::min(p.cache->slots() - 128,
+                    const int64_t budget = std::max<int64_t>(0, std::min(p.cache->slots() - part_floor(p),
                                                                         kAutoLendPct * p.cache->slots() / 100));
                     const uint64_t avail = part_bytes(p, (int32_t) (p.cache->slots() - budget));
                     const uint64_t nonring = strata::prefill::Prefill::bytes_needed_no_ring(g, *p.ses, c, srcp != nullptr);
@@ -10126,10 +10183,593 @@ int main(int argc, char** argv) {
             id.config = *config_fp;
             return true;
         };
+        // Tier-2 NVMe conversation slot cache (--conversation-cache-dir): stores evicted Tier-1 snapshots and streams
+        // live conversations directly to NVMe when RAM is below floor, using layer-by-layer streaming on restore.
+        struct DiskSlot {
+            uint64_t serial = 0;
+            uint64_t file_bytes = 0;
+            bool cvec = true;
+            bool pinned = false;
+            std::vector<int32_t> live_ids;
+            std::vector<ImgKey> live_imgs;
+            std::vector<ConvCheckpoint> checkpoints;   // ids + imgs + pinned metadata only (zero large state blobs)
+        };
+        struct DiskMatch {
+            size_t index = 0;
+            int64_t tokens = 0;
+            bool live = false;
+            uint64_t serial = 0;
+        };
+        const bool disk_asked = o.prompt_cache > 0 && !o.conversation_cache_dir.empty() &&
+                                o.conversation_cache_disk_mib > 0 && o.conversation_cache_disk_slots > 0;
+        bool disk_cache_on = disk_asked && stages.empty() && !multi_gpu && o.batch == 0 && use_mtp;
+        if (disk_asked && !disk_cache_on)
+            std::fprintf(stderr, "strata serve: warning: --conversation-cache-dir is disabled (requires single GPU, "
+                                 "no --batch, and --mtp)\n");
+        std::vector<DiskSlot> disk_slots;
+        size_t disk_bytes = 0;
+        size_t disk_evictions = 0;
+        uint64_t disk_next_serial = 1;
+        uint64_t disk_guarded = 0;
+        bool disk_guard_blocked = false;
+        auto disk_bin_path = [&](uint64_t serial) {
+            return o.conversation_cache_dir + "/auto-slot-" + std::to_string((unsigned long long) serial) + ".bin";
+        };
+        auto disk_meta_path = [&](uint64_t serial) {
+            return o.conversation_cache_dir + "/auto-slot-" + std::to_string((unsigned long long) serial) + ".meta";
+        };
+        auto disk_unlink = [&](uint64_t serial) {
+            std::error_code ec;
+            std::filesystem::remove(disk_meta_path(serial), ec);
+            std::filesystem::remove(disk_bin_path(serial), ec);
+            std::filesystem::remove(disk_bin_path(serial) + ".tmp", ec);
+            std::filesystem::remove(disk_meta_path(serial) + ".tmp", ec);
+        };
+        auto disk_meta_write = [&](uint64_t serial, const DiskSlot& sl, const strata::core::SessionFileIdentity& id,
+                                   std::string& werr) -> bool {
+            const std::string meta = disk_meta_path(serial);
+            const std::string tmp = meta + ".tmp";
+            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+            if (!out) { werr = "cannot open meta file"; return false; }
+            auto wp = [&](const void* p, size_t n) {
+                if (n && !out.write(reinterpret_cast<const char*>(p), (std::streamsize) n)) werr = "meta write failed";
+                return werr.empty();
+            };
+            auto w32 = [&](uint32_t v) { return wp(&v, 4); };
+            auto w64 = [&](uint64_t v) { return wp(&v, 8); };
+            static constexpr char kMetaMagic[8] = {'S', 'T', 'R', 'A', 'T', 'A', 'M', '1'};
+            if (!wp(kMetaMagic, 8) || !w32(1) || !w64(id.model) || !w64(id.config) || !w64(sl.file_bytes)) return false;
+            const uint8_t cvec_b = sl.cvec ? 1 : 0;
+            if (!wp(&cvec_b, 1)) return false;
+            auto w_imgs = [&](const std::vector<ImgKey>& imgs) -> bool {
+                if (!w32((uint32_t) imgs.size())) return false;
+                for (const auto& ik : imgs) {
+                    const uint64_t st = (uint64_t) ik.start;
+                    if (!w64(st) || !w64(ik.hash)) return false;
+                }
+                return true;
+            };
+            if (!w32((uint32_t) sl.live_ids.size()) || !wp(sl.live_ids.data(), sl.live_ids.size() * 4) ||
+                !w_imgs(sl.live_imgs) || !w32((uint32_t) sl.checkpoints.size()))
+                return false;
+            for (const auto& c : sl.checkpoints) {
+                const uint8_t pin_b = c.pinned ? 1 : 0;
+                if (!wp(&pin_b, 1) || !w32((uint32_t) c.ids.size()) || !wp(c.ids.data(), c.ids.size() * 4) ||
+                    !w_imgs(c.imgs))
+                    return false;
+            }
+            out.close();
+            if (!out) { werr = "meta flush failed"; std::error_code ec; std::filesystem::remove(tmp, ec); return false; }
+            std::error_code ec;
+            std::filesystem::rename(tmp, meta, ec);
+            if (ec) {
+                werr = ec.message();
+                std::filesystem::remove(tmp, ec);
+                return false;
+            }
+            return true;
+        };
+        auto disk_meta_read = [&](const std::string& path, const strata::core::SessionFileIdentity& id,
+                                  uint64_t serial, uint64_t actual_bin_bytes, DiskSlot& out_sl) -> bool {
+            std::ifstream in(path, std::ios::binary);
+            if (!in) return false;
+            auto rp = [&](void* p, size_t n) {
+                return n == 0 || (bool) in.read(reinterpret_cast<char*>(p), (std::streamsize) n);
+            };
+            auto r32 = [&](uint32_t& v) { return rp(&v, 4); };
+            auto r64 = [&](uint64_t& v) { return rp(&v, 8); };
+            char magic[8]{};
+            uint32_t ver = 0;
+            uint64_t mfp = 0, cfp = 0, fbytes = 0;
+            uint8_t cvec_b = 0;
+            if (!rp(magic, 8) || std::memcmp(magic, "STRATAM1", 8) != 0 || !r32(ver) || ver != 1 ||
+                !r64(mfp) || !r64(cfp) || mfp != id.model || cfp != id.config ||
+                !r64(fbytes) || fbytes == 0 || fbytes != actual_bin_bytes || !rp(&cvec_b, 1))
+                return false;
+            auto r_imgs = [&](std::vector<ImgKey>& imgs) -> bool {
+                uint32_t ni = 0;
+                if (!r32(ni) || ni > 4096) return false;
+                imgs.resize(ni);
+                for (auto& ik : imgs) {
+                    uint64_t st = 0;
+                    if (!r64(st) || st > (uint64_t) o.max_context || !r64(ik.hash)) return false;
+                    ik.start = (int64_t) st;
+                }
+                return true;
+            };
+            uint32_t nlive = 0, nck = 0;
+            if (!r32(nlive) || nlive == 0 || nlive > (uint32_t) o.max_context) return false;
+            DiskSlot sl;
+            sl.serial = serial;
+            sl.file_bytes = fbytes;
+            sl.cvec = cvec_b != 0;
+            sl.live_ids.resize(nlive);
+            if (!rp(sl.live_ids.data(), (size_t) nlive * 4) || !r_imgs(sl.live_imgs) || !r32(nck) || nck > 4096)
+                return false;
+            sl.checkpoints.resize(nck);
+            for (auto& c : sl.checkpoints) {
+                uint8_t pin_b = 0;
+                uint32_t nc = 0;
+                if (!rp(&pin_b, 1) || !r32(nc) || nc > (uint32_t) o.max_context) return false;
+                c.pinned = pin_b != 0;
+                if (c.pinned) sl.pinned = true;
+                c.ids.resize(nc);
+                if (!rp(c.ids.data(), (size_t) nc * 4) || !r_imgs(c.imgs)) return false;
+            }
+            out_sl = std::move(sl);
+            return true;
+        };
+        auto disk_trim = [&](uint64_t incoming_bytes) -> bool {
+            const uint64_t budget = (uint64_t) o.conversation_cache_disk_mib << 20;
+            if (incoming_bytes > budget || o.conversation_cache_disk_slots <= 0) return false;
+            auto need_drop = [&]() {
+                const bool over_slots = incoming_bytes > 0
+                                            ? (int) disk_slots.size() >= o.conversation_cache_disk_slots
+                                            : (int) disk_slots.size() > o.conversation_cache_disk_slots;
+                return over_slots || disk_bytes + incoming_bytes > budget;
+            };
+            while (!disk_slots.empty() && need_drop()) {
+                size_t victim = SIZE_MAX;
+                for (size_t i = 0; i < disk_slots.size(); ++i) {
+                    if (!disk_slots[i].pinned && !(disk_guarded != 0 && disk_slots[i].serial == disk_guarded)) {
+                        victim = i;
+                        break;
+                    }
+                }
+                if (victim == SIZE_MAX) {
+                    if (disk_guarded != 0) disk_guard_blocked = true;
+                    return false;
+                }
+                const uint64_t vs = disk_slots[victim].serial;
+                disk_bytes -= std::min<size_t>(disk_bytes, (size_t) disk_slots[victim].file_bytes);
+                disk_slots.erase(disk_slots.begin() + (ptrdiff_t) victim);
+                disk_unlink(vs);
+                ++disk_evictions;
+            }
+            return !need_drop();
+        };
+        if (disk_cache_on) {
+            std::error_code ec;
+            std::filesystem::create_directories(o.conversation_cache_dir, ec);
+            strata::core::SessionFileIdentity id;
+            std::string init_err;
+            if (ec) {
+                std::fprintf(stderr, "strata serve: warning: cannot create NVMe conversation cache dir %s (%s); "
+                                     "disabled\n", o.conversation_cache_dir.c_str(), ec.message().c_str());
+                disk_cache_on = false;
+            } else if (!session_identity(id, init_err, {})) {
+                std::fprintf(stderr, "strata serve: warning: NVMe conversation cache identity failed (%s); disabled\n",
+                             init_err.c_str());
+                disk_cache_on = false;
+            } else {
+                struct FoundDisk {
+                    std::filesystem::file_time_type mtime{};
+                    DiskSlot slot;
+                };
+                std::map<uint64_t, bool> seen_bin, seen_meta;
+                std::vector<uint64_t> orphan_serials;
+                for (const auto& entry : std::filesystem::directory_iterator(o.conversation_cache_dir, ec)) {
+                    const std::string name = entry.path().filename().string();
+                    if (name.rfind("auto-slot-", 0) != 0) continue;   // never touch manual session files
+                    if (name.size() > 4 && name.compare(name.size() - 4, 4, ".tmp") == 0) {
+                        std::filesystem::remove(entry.path(), ec);
+                        continue;
+                    }
+                    uint64_t ser = 0;
+                    const char* p = name.c_str() + 10;
+                    const auto res = std::from_chars(p, p + std::strlen(p), ser);
+                    if (res.ec != std::errc{}) continue;
+                    disk_next_serial = std::max(disk_next_serial, ser + 1);
+                    if (std::strcmp(res.ptr, ".bin") == 0) seen_bin[ser] = true;
+                    else if (std::strcmp(res.ptr, ".meta") == 0) seen_meta[ser] = true;
+                }
+                std::vector<FoundDisk> kept;
+                for (const auto& [ser, _] : seen_bin) {
+                    if (!seen_meta.count(ser)) { orphan_serials.push_back(ser); continue; }
+                    std::error_code fsec;
+                    const uint64_t bin_sz = std::filesystem::file_size(disk_bin_path(ser), fsec);
+                    const auto mtime = std::filesystem::last_write_time(disk_bin_path(ser), fsec);
+                    DiskSlot sl;
+                    if (fsec || !disk_meta_read(disk_meta_path(ser), id, ser, bin_sz, sl)) {
+                        orphan_serials.push_back(ser);
+                        continue;
+                    }
+                    kept.push_back({mtime, std::move(sl)});
+                }
+                for (const auto& [ser, _] : seen_meta)
+                    if (!seen_bin.count(ser)) orphan_serials.push_back(ser);
+                for (const uint64_t ser : orphan_serials) disk_unlink(ser);
+                std::sort(kept.begin(), kept.end(),
+                          [](const FoundDisk& a, const FoundDisk& b) { return a.mtime < b.mtime; });
+                for (auto& k : kept) {
+                    disk_bytes += (size_t) k.slot.file_bytes;
+                    disk_slots.push_back(std::move(k.slot));
+                }
+                disk_trim(0);
+                std::fprintf(stderr, "strata serve: NVMe conversation slot cache: %s (limit %.1f GiB / %d slots, "
+                                     "%zu existing slot%s / %.1f MiB)\n",
+                             o.conversation_cache_dir.c_str(), (double) o.conversation_cache_disk_mib / 1024.0,
+                             o.conversation_cache_disk_slots, disk_slots.size(),
+                             disk_slots.size() == 1 ? "" : "s", (double) disk_bytes / 1048576.0);
+            }
+        }
+        auto disk_longest_tokens = [&]() -> int64_t {
+            int64_t n = 0;
+            for (const auto& s : disk_slots) n = std::max<int64_t>(n, (int64_t) s.live_ids.size());
+            return n;
+        };
+        auto disk_clear = [&]() -> size_t {
+            const size_t n = disk_slots.size();
+            for (const auto& s : disk_slots) disk_unlink(s.serial);
+            disk_slots.clear();
+            disk_bytes = 0;
+            return n;
+        };
+        auto disk_drop_superseded = [&](const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
+                                        const std::vector<ConvCheckpoint>& ckpts, bool cvec) -> size_t {
+            auto held = [&](const ConvCheckpoint& c) {
+                if (c.ids == ids && c.imgs == imgs) return true;
+                for (const auto& k : ckpts)
+                    if (k.ids == c.ids && k.imgs == c.imgs) return true;
+                return false;
+            };
+            size_t dropped = 0;
+            for (size_t i = 0; i < disk_slots.size();) {
+                const auto& e = disk_slots[i];
+                const ConvCheckpoint* deepest = nullptr;
+                for (const auto& c : e.checkpoints)
+                    if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
+                if (e.cvec == cvec && deepest && !deepest->ids.empty() && held(*deepest) &&
+                    !(disk_guarded != 0 && e.serial == disk_guarded)) {
+                    const uint64_t ser = e.serial;
+                    disk_bytes -= std::min<size_t>(disk_bytes, (size_t) e.file_bytes);
+                    disk_slots.erase(disk_slots.begin() + (ptrdiff_t) i);
+                    disk_unlink(ser);
+                    ++dropped;
+                    continue;
+                }
+                ++i;
+            }
+            return dropped;
+        };
+        auto disk_parked_prefix_tokens = [&](const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
+                                             const std::vector<ConvCheckpoint>& ckpts, bool cvec) -> size_t {
+            size_t longest = 0;
+            for (const auto& e : disk_slots) {
+                if (e.cvec != cvec) continue;
+                const ConvCheckpoint* deepest = nullptr;
+                for (const auto& c : e.checkpoints)
+                    if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
+                if (!deepest || deepest->ids.empty()) continue;
+                bool holds = deepest->ids == ids && deepest->imgs == imgs;
+                for (const auto& k : ckpts)
+                    if (!holds && k.ids == deepest->ids && k.imgs == deepest->imgs) holds = true;
+                if (holds) longest = std::max(longest, deepest->ids.size());
+            }
+            return longest;
+        };
+        auto disk_prefix = [](const std::vector<int32_t>& pre_ids, const std::vector<ImgKey>& pre_imgs,
+                              const auto& prompt, const std::vector<ImgKey>& images) -> int64_t {
+            const size_t n = pre_ids.size();
+            if (n == 0 || n >= prompt.size()) return 0;
+            for (size_t k = 0; k < n; ++k)
+                if ((int64_t) pre_ids[k] != (int64_t) prompt[k]) return 0;
+            size_t j = 0;
+            for (const auto& ik : images) {
+                if (ik.start >= (int64_t) n) continue;
+                if (j == pre_imgs.size() || !(pre_imgs[j++] == ik)) return 0;
+            }
+            if (j != pre_imgs.size()) return 0;
+            return (int64_t) n;
+        };
+        auto disk_best = [&](const auto& prompt, const std::vector<ImgKey>& images,
+                             bool cvec) -> DiskMatch {
+            DiskMatch best;
+            for (size_t i = disk_slots.size(); i-- > 0;) {
+                const auto& e = disk_slots[i];
+                if (e.cvec != cvec) continue;
+                if (const int64_t n = disk_prefix(e.live_ids, e.live_imgs, prompt, images); n > best.tokens)
+                    best = {i, n, true, e.serial};
+                for (const auto& c : e.checkpoints)
+                    if (const int64_t n = disk_prefix(c.ids, c.imgs, prompt, images); n > best.tokens)
+                        best = {i, n, false, e.serial};
+            }
+            return best;
+        };
+        auto disk_borrows = [&](const DiskMatch& m) -> bool {
+            if (m.tokens <= 0 || m.live || m.index >= disk_slots.size() ||
+                disk_slots[m.index].serial != m.serial)
+                return false;
+            size_t deepest = 0;
+            for (const auto& c : disk_slots[m.index].checkpoints) {
+                if (c.pinned && (int64_t) c.ids.size() <= m.tokens) return false;
+                deepest = std::max(deepest, c.ids.size());
+            }
+            return (size_t) m.tokens < deepest;
+        };
+        auto disk_write_image = [&](const strata::core::SavedConversation& image, const char* reason) -> bool {
+            if (!disk_cache_on || image.live.ids.empty() || !conversations.wants((int64_t) image.live.ids.size()))
+                return false;
+            const auto t0 = Clock::now();
+            strata::core::SessionFileIdentity id;
+            std::string werr;
+            if (!session_identity(id, werr, {})) {
+                std::fprintf(stderr, "strata serve: conversation cache: NVMe %s skip (%s)\n", reason, werr.c_str());
+                return false;
+            }
+            const uint64_t est = (uint64_t) image.bytes();
+            if (!disk_trim(est)) {
+                std::fprintf(stderr, "strata serve: conversation cache: NVMe %s skip (disk budget %.1f GiB / %d slots)\n",
+                             reason, (double) o.conversation_cache_disk_mib / 1024.0,
+                             o.conversation_cache_disk_slots);
+                return false;
+            }
+            const uint64_t ser = disk_next_serial++;
+            strata::core::SessionWriteOptions wo;
+            wo.min_free_bytes = (uint64_t) o.session_min_free_mib << 20;
+            wo.progress = [](uint64_t, uint64_t) { strata::core::progress_beat(); };
+            strata::core::SessionStatus st;
+            size_t written = 0;
+            if (!strata::core::session_file_write(disk_bin_path(ser), image, id, written, werr, wo, &st)) {
+                disk_unlink(ser);
+                std::fprintf(stderr, "strata serve: conversation cache: NVMe %s failed (%s)\n", reason, werr.c_str());
+                return false;
+            }
+            DiskSlot sl;
+            sl.serial = ser;
+            sl.file_bytes = written;
+            sl.cvec = image.cvec;
+            sl.pinned = image.pinned();
+            sl.live_ids = image.live.ids;
+            sl.live_imgs = image.live.imgs;
+            sl.checkpoints.reserve(image.checkpoints.size());
+            for (const auto& c : image.checkpoints) {
+                ConvCheckpoint mc;
+                mc.ids = c.ids;
+                mc.imgs = c.imgs;
+                mc.pinned = c.pinned;
+                sl.checkpoints.push_back(std::move(mc));
+            }
+            if (!disk_meta_write(ser, sl, id, werr)) {
+                disk_unlink(ser);
+                std::fprintf(stderr, "strata serve: conversation cache: NVMe %s meta failed (%s)\n",
+                             reason, werr.c_str());
+                return false;
+            }
+            disk_bytes += written;
+            disk_slots.push_back(std::move(sl));
+            disk_trim(0);
+            std::fprintf(stderr, "strata serve: conversation cache: %s %zu tokens (%.1f MiB) to NVMe slot %llu in %.1f ms; "
+                                 "disk_slots=%zu disk_bytes=%.1f MiB evictions=%zu\n",
+                         reason, image.live.ids.size(), (double) written / 1048576.0, (unsigned long long) ser,
+                         std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                         disk_slots.size(), (double) disk_bytes / 1048576.0, disk_evictions);
+            return true;
+        };
+        auto disk_write_live = [&]() -> bool {
+            if (!disk_cache_on || !live_ok || live.empty() || !conversations.wants((int64_t) live.size()))
+                return false;
+            struct DiskStage {
+                DiskStage() { strata::core::progress_at("request: unloading conversation to NVMe"); }
+                ~DiskStage() { strata::core::progress_at("request"); strata::core::progress_beat(); }
+            } disk_stage;
+            const auto t0 = Clock::now();
+            strata::core::SessionFileIdentity id;
+            std::string werr;
+            if (!session_identity(id, werr, {})) {
+                std::fprintf(stderr, "strata serve: conversation cache: NVMe unload skip (%s)\n", werr.c_str());
+                return false;
+            }
+            if (const size_t dropped = disk_drop_superseded(live, live_imgs, checks, cvec_cached))
+                std::fprintf(stderr, "strata serve: conversation cache: dropped %zu superseded NVMe slot%s; "
+                                     "disk_slots=%zu\n", dropped, dropped == 1 ? "" : "s", disk_slots.size());
+            std::vector<ConvCheckpoint> no_checks;
+            const strata::core::ConversationView view_live{live, live_imgs, no_checks, cvec_cached};
+            strata::core::SavedConversation meta;
+            std::vector<strata::core::SessionKvSource> sources;
+            if (!strata::core::conversation_snapshot_sources(meta, sources, view_live, ss, g, mtp.kv_state(), werr)) {
+                std::fprintf(stderr, "strata serve: conversation cache: NVMe unload capture failed (%s)\n",
+                             werr.c_str());
+                return false;
+            }
+            uint64_t est = meta.live.bytes() + 65536;
+            for (const auto& s : sources)
+                for (const uint64_t sb : s.sizes) est += sb;
+            for (const auto& c : checks) est += c.bytes();
+            if (!disk_trim(est)) {
+                std::fprintf(stderr, "strata serve: conversation cache: NVMe unload skip (disk budget %.1f GiB / %d slots)\n",
+                             (double) o.conversation_cache_disk_mib / 1024.0,
+                             o.conversation_cache_disk_slots);
+                return false;
+            }
+            // Swap the live checkpoints into `meta` without duplicating large GDN/PLE payloads (~700 MiB saved).
+            meta.checkpoints.swap(checks);
+            struct RestoreChecks {
+                std::vector<ConvCheckpoint>& live_checks;
+                std::vector<ConvCheckpoint>& meta_checks;
+                ~RestoreChecks() { live_checks.swap(meta_checks); }
+            } restore_checks{checks, meta.checkpoints};
+            const uint64_t ser = disk_next_serial++;
+            strata::core::SessionWriteOptions wo;
+            wo.min_free_bytes = (uint64_t) o.session_min_free_mib << 20;
+            wo.progress = [](uint64_t, uint64_t) { strata::core::progress_beat(); };
+            strata::core::SessionStatus st;
+            size_t written = 0;
+            if (!strata::core::session_file_write(disk_bin_path(ser), meta, sources, id, written, werr, wo, &st)) {
+                disk_unlink(ser);
+                std::fprintf(stderr, "strata serve: conversation cache: NVMe unload write failed (%s)\n", werr.c_str());
+                return false;
+            }
+            DiskSlot sl;
+            sl.serial = ser;
+            sl.file_bytes = written;
+            sl.cvec = meta.cvec;
+            sl.pinned = meta.pinned();
+            sl.live_ids = std::move(meta.live.ids);
+            sl.live_imgs = std::move(meta.live.imgs);
+            sl.checkpoints.reserve(meta.checkpoints.size());
+            for (const auto& c : meta.checkpoints) {
+                ConvCheckpoint mc;
+                mc.ids = c.ids;
+                mc.imgs = c.imgs;
+                mc.pinned = c.pinned;
+                sl.checkpoints.push_back(std::move(mc));
+            }
+            if (!disk_meta_write(ser, sl, id, werr)) {
+                disk_unlink(ser);
+                std::fprintf(stderr, "strata serve: conversation cache: NVMe unload meta failed (%s)\n", werr.c_str());
+                return false;
+            }
+            const size_t ntok = sl.live_ids.size();
+            disk_bytes += written;
+            disk_slots.push_back(std::move(sl));
+            disk_trim(0);
+            std::fprintf(stderr, "strata serve: conversation cache: unloaded %zu tokens (%.1f MiB) to NVMe slot %llu in "
+                                 "%.1f ms; disk_slots=%zu disk_bytes=%.1f MiB evictions=%zu\n",
+                         ntok, (double) written / 1048576.0, (unsigned long long) ser,
+                         std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                         disk_slots.size(), (double) disk_bytes / 1048576.0, disk_evictions);
+            return true;
+        };
+        auto disk_restore = [&](const DiskMatch& m, bool borrow, bool want_cvec,
+                                const std::function<void()>& quiesce, int64_t& out_resume,
+                                bool& out_from_live, bool& ss_touched, std::string& rerr) -> bool {
+            ss_touched = false;
+            size_t idx = SIZE_MAX;
+            for (size_t i = 0; i < disk_slots.size(); ++i)
+                if (disk_slots[i].serial == m.serial) { idx = i; break; }
+            if (idx == SIZE_MAX) { rerr = "NVMe conversation slot vanished"; return false; }
+            const auto t0 = Clock::now();
+            strata::core::SessionFileIdentity id;
+            if (!session_identity(id, rerr, {})) return false;
+            strata::core::SessionReadLimits limits;
+            limits.progress = [](uint64_t, uint64_t) { strata::core::progress_beat(); };
+            const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
+            limits.admit = [floor, &o, &conversations](uint64_t need, std::string& why) {
+                auto check = [&](std::optional<strata::core::HostMemoryReading>& hm) {
+                    hm = strata::core::sample_host_memory();
+                    return strata::core::conversation_memory_admit(
+                        hm ? std::optional<uint64_t>(hm->available) : std::nullopt, need, floor);
+                };
+                std::optional<strata::core::HostMemoryReading> hm;
+                if (check(hm)) return true;
+                while (conversations.size() > 0 && conversations.evict_oldest())
+                    if (check(hm)) return true;
+                why = "not enough RAM to stream NVMe slot (" + std::to_string(need >> 20) + " MiB plus " +
+                      std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB floor, " +
+                      ram_note(hm) + ")";
+                return false;
+            };
+            if (!strata::core::conversation_session_read_limits(
+                    limits, ss, g, mtp.kv_state(), (uint64_t) o.max_context,
+                    (uint64_t) std::max(o.prompt_cache, 1), rerr))
+                return false;
+            strata::core::SavedConversation meta;
+            size_t rbytes = 0;
+            strata::core::SessionStatus st;
+            const size_t qsa_n = (size_t) std::max<int64_t>(ss.qsa_alloc, 0);
+            int64_t cap_tok = 0;
+            auto on_pre_kv = [&](const strata::core::SavedConversation& hdr, std::string& pe) -> bool {
+                if (!hdr.stage_images.empty()) { pe = "NVMe slot has unexpected stage images"; return false; }
+                if (hdr.cvec != want_cvec) { pe = "NVMe slot cvec mismatch"; return false; }
+                if (!strata::core::conversation_checkpoint_validate(hdr.live, ss, g, pe)) return false;
+                for (const auto& ck : hdr.checkpoints)
+                    if (!strata::core::conversation_checkpoint_validate(ck, ss, g, pe)) return false;
+                if (!kvg_ensure((int64_t) hdr.live.ids.size() + 256, quiesce)) {
+                    pe = "cannot grow K/V for NVMe conversation slot";
+                    return false;
+                }
+                if (cudaDeviceSynchronize() != cudaSuccess) {
+                    pe = std::string("NVMe restore sync: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+                cap_tok = (int64_t) hdr.live.ids.size();
+                return true;
+            };
+            auto on_layer_kv = [&](size_t layer_idx, size_t n_layers, const strata::core::ConversationKv& kv,
+                                   std::string& le) -> bool {
+                const bool include_idx = layer_idx < qsa_n;
+                if (!include_idx && (layer_idx != qsa_n || n_layers != qsa_n + 1)) {
+                    le = "unexpected NVMe K/V layer index";
+                    return false;
+                }
+                ss_touched = true;
+                const auto& target_st = include_idx ? ss.qsa_states[(size_t) ss.qsa_ord0 + layer_idx] : mtp.kv_state();
+                if (borrow)
+                    return strata::core::conversation_kv_restore_prefix(kv, target_st, g, cap_tok, m.tokens,
+                                                                        include_idx, le);
+                return strata::core::conversation_kv_restore(kv, target_st, g, cap_tok, include_idx, le);
+            };
+            if (!strata::core::session_file_read_streaming(disk_bin_path(m.serial), id, meta, rbytes, rerr, limits,
+                                                            on_pre_kv, on_layer_kv, &st))
+                return false;
+            if (!borrow && !strata::core::conversation_checkpoint_restore(meta.live, ss, g, rerr)) {
+                ss_touched = true;
+                return false;
+            }
+            if (borrow) {
+                checks.clear();
+                live.clear();
+                live_imgs.clear();
+                for (auto& c : meta.checkpoints) {
+                    if ((int64_t) c.ids.size() <= m.tokens && disk_prefix(c.ids, c.imgs, meta.live.ids, meta.live.imgs) > 0) {
+                        if ((int64_t) c.ids.size() == m.tokens) {
+                            live = c.ids;
+                            live_imgs = c.imgs;
+                        }
+                        checks.push_back(std::move(c));
+                    }
+                }
+                cvec_cached = meta.cvec;
+                out_resume = m.tokens;
+                out_from_live = false;
+                DiskSlot donor = std::move(disk_slots[idx]);
+                disk_slots.erase(disk_slots.begin() + (ptrdiff_t) idx);
+                disk_slots.push_back(std::move(donor));
+            } else {
+                live = std::move(meta.live.ids);
+                live_imgs = std::move(meta.live.imgs);
+                checks = std::move(meta.checkpoints);
+                cvec_cached = meta.cvec;
+                out_resume = m.tokens;
+                out_from_live = m.live;
+                const uint64_t ser = disk_slots[idx].serial;
+                disk_bytes -= std::min<size_t>(disk_bytes, (size_t) disk_slots[idx].file_bytes);
+                disk_slots.erase(disk_slots.begin() + (ptrdiff_t) idx);
+                disk_unlink(ser);
+            }
+            std::fprintf(stderr, "strata serve: conversation cache: %s %lld tokens (%.1f MiB) from NVMe slot %llu (%s) "
+                                 "in %.1f ms; disk_slots=%zu disk_bytes=%.1f MiB\n",
+                         borrow ? "borrowed" : "restored", (long long) out_resume, (double) rbytes / 1048576.0,
+                         (unsigned long long) m.serial, out_from_live ? "live" : "checkpoint",
+                         std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                         disk_slots.size(), (double) disk_bytes / 1048576.0);
+            return true;
+        };
         // Save only on a switch/rewind, not on each continuing request. No graph
         // addresses change: all parked images live in ordinary host vectors.
         auto park_current_body = [&](size_t held) -> bool {
-            if (!conversations.enabled() || !live_ok || live.empty()) return true;
+            if ((!conversations.enabled() && !disk_cache_on) || !live_ok || live.empty()) return true;
             // #2049: parking copies the outgoing conversation's running checkpoints and K/V into host memory, which
             // is a silent stretch of the "request" stage; when the OS has paged that memory out it takes minutes.
             // Named, so a stall report says "parking"; its copies beat (conversation_copy.hpp), so the watchdog
@@ -10153,6 +10793,11 @@ int main(int argc, char** argv) {
             if (const size_t dropped = conversations.drop_superseded(live, live_imgs, checks, cvec_cached))
                 std::fprintf(stderr, "strata serve: conversation cache: dropped %zu superseded cop%s of this "
                              "conversation; parked=%zu\n", dropped, dropped == 1 ? "y" : "ies", conversations.size());
+            if (disk_cache_on) {
+                if (const size_t d_dropped = disk_drop_superseded(live, live_imgs, checks, cvec_cached))
+                    std::fprintf(stderr, "strata serve: conversation cache: dropped %zu superseded NVMe slot%s; "
+                                 "disk_slots=%zu\n", d_dropped, d_dropped == 1 ? "" : "s", disk_slots.size());
+            }
             // A layer split parks one image per stage: the first stage's (with the draft layer's K/V) and one per
             // later stage (without it - the draft ring is saved once).  The checkpoints are MOVED apart into their
             // stage parts for the capture and put back together whichever way this ends (no running state copied).
@@ -10212,6 +10857,34 @@ int main(int argc, char** argv) {
                 err.clear();
             }
             estimate += stage_estimate;
+            const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024;
+            const size_t retained = reuse.bytes() + stage_retained;
+            const size_t additional = estimate > retained ? estimate - retained : 0;
+            // When RAM cannot hold `estimate` (budget or physical RAM even after freeing every evictable Tier-1 slot),
+            // keep warm Tier-1 slots in RAM and stream the outgoing conversation directly to Tier-2 NVMe.
+            const bool ram_budget_ok = conversations.enabled() && held <= conversations.budget() &&
+                                       estimate <= conversations.budget() - held;
+            const std::optional<strata::core::HostMemoryReading> pre_mem = strata::core::sample_host_memory();
+            const bool ram_phys_possible = pre_mem && strata::core::conversation_memory_admit(
+                std::optional<uint64_t>(pre_mem->available + conversations.evictable_bytes()), additional, floor);
+            if ((!ram_budget_ok || !ram_phys_possible) && disk_cache_on) {
+                std::fprintf(stderr, "strata serve: conversation cache: RAM tier full/tight (est %zu MiB, %s); "
+                                     "streaming outgoing to NVMe\n", estimate >> 20, ram_note(pre_mem).c_str());
+                disk_write_live();
+                return true;
+            }
+            if (!ram_budget_ok) {
+                std::fprintf(stderr, "strata serve: conversation cache: skip parking (snapshot %zu MiB exceeds available budget)\n",
+                             estimate >> 20);
+                return true;
+            }
+            if (disk_cache_on) {
+                while (conversations.needs_eviction(estimate, held)) {
+                    auto ev = conversations.take_oldest_evictable();
+                    if (!ev) break;
+                    disk_write_image(*ev, "spilled");
+                }
+            }
             // A park carrying its own retained K/V replaces memory the cache
             // already held, so capacity is make_room's call - it runs next either
             // way, and put()'s accounting still bounds the budget. The with-reuse
@@ -10219,25 +10892,23 @@ int main(int argc, char** argv) {
             // capacity and directories, and put() charges that same true size -
             // a capped figure would under-evict and overfill the budget.
             if (!conversations.make_room(estimate, held)) {
+                if (disk_cache_on && !conversations.guard_blocked()) {
+                    std::fprintf(stderr, "strata serve: conversation cache: RAM budget kept pinned entries; "
+                                         "streaming outgoing to NVMe\n");
+                    disk_write_live();
+                    return true;
+                }
                 std::fprintf(stderr, "strata serve: conversation cache: skip parking (snapshot %zu MiB exceeds available budget)\n",
                              estimate >> 20);
                 return true;
             }
             const auto t0 = Clock::now();
             try {
-                const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024;
-                const size_t retained = reuse.bytes() + stage_retained;
-                const size_t additional = estimate > retained ? estimate - retained : 0;
                 // The physical-RAM gate: the incoming snapshot has to fit beside the floor.  make_room()
                 // above only balanced the cache's own budget, so a full cache leaves this one short even
                 // though every parked conversation could give its RAM back - and refusing here throws
                 // away the whole prompt read that produced this snapshot (measured: 270k tokens, 96 s).
-                // Evict the least recently active parked conversations until it fits, or until none are
-                // left.  Each ConversationBuffer is a list of 16 MiB segments, each segment its own
-                // allocation, so an evicted entry is back with the kernel before the next check reads
-                // /proc/meminfo; no waiting is needed.  slots() bounds the loop, and the two lines
-                // below say what it did either way.  The reading is the guard's (MemAvailable, the cgroup
-                // limits above the engine, --memory-limit-mib); `mem` keeps the last one for the refusal line.
+                // Evict/spill the least recently active parked conversations until it fits, or until none are left.
                 size_t evicted = 0;
                 std::optional<strata::core::HostMemoryReading> mem;
                 auto admit = [&] {
@@ -10245,17 +10916,33 @@ int main(int argc, char** argv) {
                     return strata::core::conversation_memory_admit(
                         mem ? std::optional<uint64_t>(mem->available) : std::nullopt, additional, floor);
                 };
-                while (!admit() && conversations.size() > 0 && evicted < conversations.slots() &&
-                       conversations.evict_oldest())
-                    ++evicted;
+                while (!admit() && conversations.size() > 0 && evicted < conversations.slots()) {
+                    if (disk_cache_on) {
+                        auto ev = conversations.take_oldest_evictable();
+                        if (!ev) break;
+                        disk_write_image(*ev, "spilled");
+                        ++evicted;
+                    } else if (conversations.evict_oldest()) {
+                        ++evicted;
+                    } else {
+                        break;
+                    }
+                }
                 if (!admit()) {
+                    if (disk_cache_on) {
+                        std::fprintf(stderr, "strata serve: conversation cache: physical RAM tight (%s); "
+                                             "streaming outgoing to NVMe\n", ram_note(mem).c_str());
+                        disk_write_live();
+                        return true;
+                    }
                     std::fprintf(stderr, "strata serve: conversation cache: skip parking (physical RAM admission; need %zu MiB plus %lld MiB floor, %s; evicted %zu, %zu still parked)\n",
                                  additional >> 20, (long long) o.conversation_cache_min_free_mib, ram_note(mem).c_str(),
                                  evicted, conversations.size());
                     return true;
                 }
                 if (evicted)
-                    std::fprintf(stderr, "strata serve: conversation cache: evicted %zu parked conversation%s to admit this snapshot (%zu MiB plus %lld MiB floor)\n",
+                    std::fprintf(stderr, "strata serve: conversation cache: %s %zu parked conversation%s to admit this snapshot (%zu MiB plus %lld MiB floor)\n",
+                                 disk_cache_on ? "spilled" : "evicted",
                                  evicted, evicted == 1 ? "" : "s", additional >> 20,
                                  (long long) o.conversation_cache_min_free_mib);
                 strata::core::SavedConversation image;
@@ -10276,6 +10963,12 @@ int main(int argc, char** argv) {
                 const auto mem_after = strata::core::sample_host_memory();
                 if (!strata::core::conversation_memory_admit(
                         mem_after ? std::optional<uint64_t>(mem_after->available) : std::nullopt, 0, floor)) {
+                    if (disk_cache_on) {
+                        std::fprintf(stderr, "strata serve: conversation cache: RAM floor tight after capture (%s); "
+                                             "writing captured snapshot to NVMe\n", ram_note(mem_after).c_str());
+                        disk_write_image(image, "unloaded");
+                        return true;
+                    }
                     std::fprintf(stderr, "strata serve: conversation cache: skip parking (RAM floor after capture: %lld MiB needed, %s)\n",
                                  (long long) o.conversation_cache_min_free_mib, ram_note(mem_after).c_str());
                     return true;
@@ -10287,9 +10980,12 @@ int main(int argc, char** argv) {
                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                              conversations.size(), conversations.bytes(), conversations.evictions(), snapshot_bytes, reused_bytes);
             } catch (const std::bad_alloc&) {
-                // The active state has not been touched. Continue with normal
-                // prompt processing rather than killing a serving process.
-                std::fprintf(stderr, "strata serve: conversation cache: allocation failed; skip parking\n");
+                if (disk_cache_on) {
+                    std::fprintf(stderr, "strata serve: conversation cache: RAM allocation failed; trying NVMe unload\n");
+                    disk_write_live();
+                } else {
+                    std::fprintf(stderr, "strata serve: conversation cache: allocation failed; skip parking\n");
+                }
             }
             return true;
         };
@@ -13575,7 +14271,7 @@ int main(int argc, char** argv) {
                 live_ok = false;
                 checks.clear();
                 tail_ckpt_len = -1;
-                const size_t n_parked = conversations.clear();
+                const size_t n_parked = conversations.clear() + disk_clear();
                 size_t n_slots = 0, n_running = 0;
                 for (BSlot& sl : bs)
                     if (sl.active) {   // a running slot finishes its reply, but is not kept as a cache after it
@@ -13697,17 +14393,21 @@ int main(int argc, char** argv) {
                 }
             }
             const auto parked = conversations.best(ids, req_imgs, want_cvec);
+            const auto dp = disk_cache_on ? disk_best(ids, req_imgs, want_cvec) : DiskMatch{};
             std::optional<strata::core::SavedConversation> incoming;
             // A checkpoint inside ANOTHER parked conversation (a sibling subagent's system prompt and tools, say) is
             // borrowed: its K/V up to there and the checkpoint come over, and that conversation stays parked for its
             // own next turn (ConversationCache::borrows).  Everything else is taken whole, as before.
             // (a layer split restores whole stage images only, so it never borrows; a batch slot that holds a longer
             // start of this prompt wins as before)
-            bool borrow = stages.empty() && parked.tokens > std::max(resume, slot_tokens) &&
-                          conversations.borrows(parked);
-            if (parked.tokens > std::max(resume, slot_tokens) && !borrow)
+            const int64_t live_best = std::max(resume, slot_tokens);
+            const bool use_ram = parked.tokens > live_best && parked.tokens >= dp.tokens;
+            const bool use_disk = !use_ram && dp.tokens > live_best;
+            bool borrow = use_ram && stages.empty() && conversations.borrows(parked);
+            const bool disk_borrow = use_disk && stages.empty() && disk_borrows(dp);
+            if (use_ram && !borrow)
                 incoming.emplace(conversations.take(parked.index));
-            if (incoming || borrow) slot_source = -1;
+            if (incoming || borrow || use_disk) slot_source = -1;
             // Reject the entire image before parking/overwriting the outgoing
             // state. Invalid entries can safely fall back to its existing prefix.
             if (incoming && incoming->stage_images.size() != stages.size()) {
@@ -13749,7 +14449,7 @@ int main(int argc, char** argv) {
             // dozen tokens, cheaper to read than the prefix's whole K/V is to copy to the host - so it is not parked:
             // N queries keep one prefix.  A request without pin=, or one that resumes anywhere else, parks as before.
             bool pin_sibling = false;
-            if (req_pin > 0 && req_ckpt && o.prompt_cache >= 3 && !from_live && !incoming && slot_source < 0 &&
+            if (req_pin > 0 && req_ckpt && o.prompt_cache >= 3 && !from_live && !incoming && !use_disk && slot_source < 0 &&
                 resume == req_pin && live_ok)
                 for (const ConvCheckpoint& c : checks)
                     if ((int64_t) c.ids.size() == resume && c.pinned) pin_sibling = true;
@@ -13757,9 +14457,12 @@ int main(int argc, char** argv) {
             // this conversation wrote last), so a conversation that advanced fewer than N tokens since then keeps it:
             // it still holds this conversation's prefix, and re-parking writes the whole snapshot only for the next
             // turn to drop it again.  0 (the default) parks every turn, as before.
-            const size_t park_held = o.conversation_cache_park_gain > 0
-                                         ? conversations.parked_prefix_tokens(live, live_imgs, checks, cvec_cached)
-                                         : 0;
+            size_t park_held = 0;
+            if (o.conversation_cache_park_gain > 0) {
+                park_held = conversations.parked_prefix_tokens(live, live_imgs, checks, cvec_cached);
+                if (disk_cache_on)
+                    park_held = std::max(park_held, disk_parked_prefix_tokens(live, live_imgs, checks, cvec_cached));
+            }
             const bool park_worth = o.conversation_cache_park_gain <= 0 || park_held == 0 ||
                                     (int64_t) live.size() >= (int64_t) park_held + o.conversation_cache_park_gain;
             if (borrow && !pin_sibling && park_worth) {
@@ -13783,6 +14486,37 @@ int main(int argc, char** argv) {
                         std::printf("ERR %s\n", err.c_str());
                         return 1;
                     }
+                }
+            } else if (use_disk) {
+                if (!pin_sibling && park_worth) {
+                    disk_guarded = dp.serial;
+                    disk_guard_blocked = false;
+                    const bool parked_ok = park_current(0);
+                    disk_guarded = 0;
+                    if (!parked_ok) {
+                        std::printf("ERR %s\n", err.c_str());
+                        return 1;
+                    }
+                }
+                bool ss_touched = false;
+                std::string rerr;
+                if (!disk_restore(dp, disk_borrow, want_cvec, kv_quiesce, resume, from_live, ss_touched, rerr)) {
+                    if (ss_touched) {
+                        std::printf("ERR restoring NVMe conversation slot: %s\n", rerr.c_str());
+                        return 1;
+                    }
+                    std::fprintf(stderr, "strata serve: conversation cache: NVMe restore skipped (%s); falling back to prompt read\n",
+                                 rerr.c_str());
+                    for (size_t di = 0; di < disk_slots.size(); ++di) {
+                        if (disk_slots[di].serial == dp.serial) {
+                            disk_bytes -= std::min<size_t>(disk_bytes, (size_t) disk_slots[di].file_bytes);
+                            disk_slots.erase(disk_slots.begin() + (ptrdiff_t) di);
+                            disk_unlink(dp.serial);
+                            break;
+                        }
+                    }
+                } else {
+                    lent_slot = -1;
                 }
             } else if ((!from_live || incoming || slot_source >= 0) && !pin_sibling && park_worth &&
                        !park_current(incoming ? incoming->bytes() : 0)) {
@@ -13957,7 +14691,9 @@ int main(int argc, char** argv) {
                 kv_quiesce();
                 // STRATA_KV_GROW_HOLD=1 (opt-in): keep the K/V as long as the longest parked conversation; default: trim to this request alone, as 0.1.40
                 static const bool hold_on = [] { const char* v = std::getenv("STRATA_KV_GROW_HOLD"); return v != nullptr && std::atoi(v) != 0; }();
-                if (!kvg_trim(n + 256, hold_on ? conversations.longest_tokens() + 256 : 0)) {
+                const int64_t park_hold = std::max(conversations.longest_tokens(),
+                                                   disk_cache_on ? disk_longest_tokens() : int64_t{0});
+                if (!kvg_trim(n + 256, hold_on && park_hold > 0 ? park_hold + 256 : 0)) {
                     std::printf("ERR the K/V could not give its VRAM back to the expert cache\n");
                     std::fflush(stdout);
                     return 1;
@@ -17274,6 +18010,13 @@ int main(int argc, char** argv) {
                 helper_blobs_before = blobs;
                 helper_bytes_before = bytes;
             }
+        }
+        if (disk_cache_on) {
+            while (conversations.size() > 0) {
+                const auto ev = conversations.take(0);
+                disk_write_image(ev, "exit-flushed");
+            }
+            if (live_ok && conversations.wants((int64_t) live.size())) disk_write_live();
         }
         save_profile("exit");   // #477: QUIT, or the server closed stdin
 #if defined(STRATA_GPU_METAL)

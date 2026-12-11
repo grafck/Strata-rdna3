@@ -235,6 +235,19 @@ bool session_file_read(const std::string& path, const SessionFileIdentity& id, S
                        size_t& bytes, std::string& error, const SessionReadLimits& limits = {},
                        SessionStatus* status = nullptr);
 
+// Streaming read: parses header, identity, live state and checkpoints into `meta_out` (with `meta_out.kv` empty),
+// invokes `on_pre_kv(meta_out, error)` once before reading K/V layers, and then reads one K/V layer at a time into
+// a single temporary ConversationKv buffer and invokes `on_layer_kv(layer_idx, n_layers, layer_kv, error)` before
+// freeing that layer's buffer, finally verifying the payload hash and trailer.
+// Peak host RAM is only the checkpoints + 1 single K/V layer (~200-270 MiB) + 16 MiB read buffer instead of all 13 K/V layers (~3.5 GiB).
+using SessionPreKvFn = std::function<bool(const SavedConversation& meta, std::string& error)>;
+using SessionLayerKvFn = std::function<bool(size_t layer_idx, size_t n_layers, const ConversationKv& kv, std::string& error)>;
+uint64_t session_read_streaming_peak_bytes(const SessionReadLimits& limits);
+bool session_file_read_streaming(const std::string& path, const SessionFileIdentity& id, SavedConversation& meta_out,
+                                 size_t& bytes, std::string& error, const SessionReadLimits& limits,
+                                 const SessionPreKvFn& on_pre_kv, const SessionLayerKvFn& on_layer_kv,
+                                 SessionStatus* status = nullptr);
+
 // The folder the free-space preflight asks about for `path`, by the rules of Windows or of POSIX (exposed so both can
 // be tested anywhere).  Windows: backslashes and a trailing backslash, as GetDiskFreeSpaceExW requires for a UNC
 // folder (\\server\share\dir\) and gives a drive root (C:\); empty for a bare file name (the current folder).

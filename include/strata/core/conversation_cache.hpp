@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -215,7 +216,14 @@ public:
     /// with one long conversation spends the cache on the side requests and evicts the long one (oldest first) -
     /// exactly the reuse it wanted.  0 parks every conversation, whatever its size.
     bool wants(int64_t tokens) const { return min_tokens_ <= 0 || tokens >= min_tokens_; }
+    size_t budget() const { return budget_; }
     size_t bytes() const { return bytes_ + reuse_.bytes(); }
+    size_t evictable_bytes() const {
+        size_t n = reuse_.bytes();
+        for (size_t i = 0; i < entries_.size(); ++i)
+            if (!entries_[i].pinned() && !(guarded_ != 0 && serials_[i] == guarded_)) n += entries_[i].bytes();
+        return n;
+    }
     size_t size() const { return entries_.size(); }
     size_t evictions() const { return evictions_; }
     // the longest parked conversation, in tokens (--kv-grow keeps the K/V that long while it could be restored)
@@ -270,6 +278,24 @@ public:
         bytes_ -= out.bytes();
         erase(index);
         return out;
+    }
+
+    std::optional<SavedConversation> take_oldest_evictable() {
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            if (entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_)) continue;
+            SavedConversation out = std::move(entries_[i]);
+            bytes_ -= out.bytes();
+            erase(i);
+            ++evictions_;
+            return out;
+        }
+        return std::nullopt;
+    }
+
+    bool needs_eviction(size_t incoming, size_t held = 0) {
+        if (!enabled() || held > budget_ || incoming > budget_ - held) return false;
+        if (bytes() > budget_ - held - incoming) reuse_ = {};
+        return !entries_.empty() && (entries_.size() >= slots_ || bytes_ > budget_ - held - incoming);
     }
 
     // A checkpoint inside a parked conversation that a NEW conversation starts with - a sibling subagent sharing the
